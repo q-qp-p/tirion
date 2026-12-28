@@ -64,11 +64,19 @@
 # --app-only or --version), TIRION_DOGFOOD_STAGE_DIR, TIRION_DOGFOOD_EVENTS_FILE,
 # TIRION_DOGFOOD_INSTALL_DIR and TIRION_HOME, then reads the events, in the update
 # progress format, which end in
-# `staged`. Any other driver, and a driven run without --stage-only or an
+# `staged`. A driver that accepts an XZ stage sets TIRION_DOGFOOD_XZ to
+# the same fresh folder as TIRION_DOGFOOD_STAGE_DIR.
+# An unknown driver, and a driven run without --stage-only or an
 # empty folder to stage in, are refused before anything runs, with a
 # `failed` event in the words the person reads.
 
 set -eu
+
+# A capability of the driver for this invocation only. Keep it out of the
+# environment of every program we start, including the staged build.
+unset DRIVER_XZ
+DRIVER_XZ="${TIRION_DOGFOOD_XZ:-}"
+unset TIRION_DOGFOOD_XZ
 
 # Where this run takes Tirion from: the public releases, the one source
 # this copy holds. TIRION_INSTALL_SOURCE, where set, must name release.
@@ -554,6 +562,119 @@ build_incomplete() {
 save_failed() {
   FAILURE_DETAIL="$1"
   err "Couldn't save the download · nothing changed · make sure you can write to the install folder and its disk has room, then run this command again"
+}
+
+# The way on where the folder this run downloads into, its temporary
+# folder's, has too little room: on Linux another folder, which TMPDIR names
+# to mktemp; on macOS, whose mktemp keeps to the person's own temporary
+# folder whatever TMPDIR says, and for a run `tirion update install` drives,
+# which names the folder itself beside the installation, free space on its
+# disk.
+temporary_room_step() {
+  if [ "$DRIVER" -eq 1 ] || [ "$(uname -s)" = Darwin ]; then
+    printf '%s' 'free disk space, then run this command again'
+  else
+    printf '%s' 'set TMPDIR to a folder with more free space, then run this command again'
+  fi
+}
+
+# What a download whose client could not write it says, GITHUB_FAILURE_REASON
+# the client's exit status: every download goes into the run's temporary
+# folder, which could not take it.
+download_unsaved_clause() {
+  printf '%s' "what it downloaded could not be saved in $(dirname "$tmpdir"), as when its disk is full ($GITHUB_FAILURE_REASON)"
+}
+
+# The words of an unpack of a checked download that failed, of the kind $1
+# (unpack_failure), by the tool $2: UNPACK_REASON, what happened, and
+# UNPACK_STEP, the way on. A run again downloads afresh what changed after
+# its check, and where that fails again this computer is at fault, not the
+# release; an archive this system's tool cannot read is the release's to
+# hear of; and files that could not be written into the run's temporary
+# folder go where there is room.
+unpack_failure_words() {
+  case "$1" in
+    changed)
+      UNPACK_REASON="the download passed its checks, then changed on this computer"
+      UNPACK_STEP="run this command again, and if it fails again, check this computer's memory and disk"
+      ;;
+    unwritable)
+      UNPACK_REASON="what it unpacked could not be saved in $(dirname "$tmpdir"), as when its disk is full"
+      UNPACK_STEP="$(temporary_room_step)"
+      ;;
+    *)
+      UNPACK_REASON="the download passed its checks, but this system's $2 could not unpack it"
+      UNPACK_STEP="$RETRY_STEP"
+      ;;
+  esac
+}
+
+# Why the unpack of the archive named first, held to the SHA-256 named
+# second before it, by the tool named third, which said what is given
+# fourth, kept from the terminal, and ended with the status given fifth,
+# failed; the argument given sixth and on read the whole archive with the
+# same tool, writing nothing. UNPACK_SAID is the first line the tool said,
+# or its status where it said nothing, the failure's cause. UNPACK_KIND is
+# changed where the archive no longer has the SHA-256 it was checked
+# against, as when a fault of this computer's memory, disk or filesystem
+# changed it after its check; unwritable where the read alone goes through,
+# as when the folder it unpacks into has no room left; and unreadable where
+# that read fails too, as when this system's tar or gzip cannot read a
+# sound archive. None of it runs until an unpack fails.
+unpack_failure() {
+  unpack_archive="$1"
+  unpack_expected="$2"
+  unpack_tool="$3"
+  unpack_said_raw="$4"
+  unpack_status="$5"
+  UNPACK_SAID="$(printf '%s\n' "$unpack_said_raw" | sed -n '/[^[:space:]]/{p;q;}')"
+  [ -n "$UNPACK_SAID" ] || UNPACK_SAID="$unpack_tool exited with status $unpack_status"
+  shift 5
+  if [ "$(sha256_file "$unpack_archive")" != "$unpack_expected" ]; then
+    UNPACK_KIND=changed
+  elif "$@" > /dev/null 2>&1; then
+    UNPACK_KIND=unwritable
+  else
+    UNPACK_KIND=unreadable
+  fi
+}
+
+# The room free, in KiB, on the filesystem that holds the given folder, as
+# 'df -Pk' says it, which POSIX, BusyBox and macOS's df all take: the
+# Available column of its one line, the number before the Capacity column's
+# percentage, as a filesystem's name may hold spaces. Fails where df is
+# missing or says nothing readable.
+free_room_kib() {
+  room_folder="$1"
+  have df || return 1
+  LC_ALL=C df -Pk "$room_folder" 2>/dev/null | LC_ALL=C awk '
+    NR == 2 {
+      for (i = 5; i <= NF; i++) {
+        if ($i ~ /^[0-9]+%$/ && $(i - 1) ~ /^[0-9]+$/) { print $(i - 1); found = 1; exit }
+      }
+    }
+    END { if (!found) exit 1 }
+  '
+}
+
+# Stops before a download of the given size in bytes, a size the signed
+# manifest or the artifact list states, into the given file, where the
+# filesystem it goes to has less room free than that: Tirion CLI's run
+# stops, and Tirion Desktop's part ends, in words that name the run's
+# temporary folder. Where df cannot say, the download goes on, and a write
+# that fails says so (describe_github_failure).
+require_download_room() {
+  room_target="$1"
+  room_needed="$2"
+  case "$room_needed" in
+    ''|0|*[!0-9]*) return 0 ;;
+    *) ;;
+  esac
+  room_free_kib="$(free_room_kib "$(dirname "$room_target")")" || return 0
+  [ "$room_free_kib" -lt $(( (room_needed + 1023) / 1024 )) ] || return 0
+  room_clause="the download needs $(format_download_bytes "$room_needed") free in $(dirname "$tmpdir"), and $(format_download_bytes "$((room_free_kib * 1024))") is free"
+  [ "$EVENT_SCOPE" != app ] || desktop_fail "$room_clause" room
+  err "Couldn't download $(selected_build) · nothing changed · $room_clause · $(temporary_room_step)"
 }
 
 # Whether the switch $1, which the variable $2 sets, is on.
@@ -3245,6 +3366,73 @@ detect_platform_artifact() {
   esac
 }
 
+# Read through the end of the compressed stream, past the tar's zero
+# blocks. On macOS use the system reader to preserve AppleDouble metadata.
+# On Linux ask tar for XZ explicitly, including in the capability probe.
+xz_tar() (
+  unset TAR_OPTIONS XZ_DEFAULTS XZ_OPT
+  if [ "$DESKTOP_PLATFORM" = macos ]; then
+    unset COPYFILE_DISABLE
+    PATH=/usr/bin:/bin /usr/bin/tar --ignore-zeros "$@"
+  else
+    tar --ignore-zeros -J "$@"
+  fi
+)
+
+# A tar that detects the format itself could accept another format as XZ.
+xz_file() (
+  [ "$DESKTOP_PLATFORM" != macos ] || PATH=/usr/bin:/bin
+  [ "$(od -An -tx1 -N6 "$1" | tr -d "$WHITESPACE_CLASS")" = fd377a585a00 ] \
+    && [ "$(tail -c 2 "$1")" = YZ ]
+)
+
+# GNU tar and bsdtar print the extracted name differently. A second
+# name means tar may have overwritten the program we are about to run.
+one_cli_member() {
+  [ "$1" = tirion ] || [ "$1" = "x tirion" ]
+}
+
+# A pasted run hands the stage to the very build offering this archive.
+# When a driver will take it instead, it must name this exact staging
+# folder. A flag inherited by an older driver cannot vouch for its stage.
+xz_supported() {
+  if [ "$RUN_MODE" = stage_only ]; then
+    [ -n "$DRIVER_XZ" ] && [ "$DRIVER_XZ" = "$TIRION_DOGFOOD_STAGE_DIR" ] || return 1
+    # An emulated Linux driver can install the native gzip archive, but
+    # an XZ stage must match the driver's own architecture.
+    native_program_matches_platform "$INSTALL_DIR/tirion" driver || return 1
+  fi
+  # Each sample holds a ustar member named tirion with one x86 CALL or
+  # ARM64 BL, compressed by xz -T1 with --x86 or --arm64 followed by
+  # --lzma2=preset=9e,dict=64MiB. Try the exact CLI extraction, including
+  # options a minimal tar may lack even where it can decode plain XZ.
+  (
+    [ "$DESKTOP_PLATFORM" != macos ] || PATH=/usr/bin:/bin
+    if [ "$DESKTOP_ARCH" = x86_64 ]; then
+      xz_bytes='\0350\0001\0002\0003\0000'
+      base64 -d > "$tmpdir/xz-probe.tar.xz" <<'EOF' || return 1
+/Td6WFoAAATm1rRGAgEEACEBHACHbtrl4Cf/AFtdADoaSqs5jvwE790Olw/t5h1v
+cB7YwY5Hcq5KuKjA3QSpO4qPo46EonvSVRL4EwezJCb8TFrmVM2aUSsvRVBAoWJR
+ZEmvWBixdKoMayjucFfuSr4OE0M7A5LCRwAAAIdzqGhx4lR7AAF3gFAAAACUVpmv
+scRn+wIAAAAABFla
+EOF
+    else
+      xz_bytes='\0001\0002\0003\0224'
+      base64 -d > "$tmpdir/xz-probe.tar.xz" <<'EOF' || return 1
+/Td6WFoAAATm1rRGAgEKACEBHAD3D9Df4Cf/AFpdADoaSqs5jvwE790Olw/t5h1v
+cB8tnnBk1fLDEsUrXTgKL9xAywwelypvljjznSCLC4CwoXAVhPgzTTbkLlmEvGp2
+JeW9j0Gqp/1ib7ebjwK7bCyx6bx4UBPHAAAAAEBreO+j4v1eAAF2gFAAAAAxhcVk
+scRn+wIAAAAABFla
+EOF
+    fi
+    xz_file "$tmpdir/xz-probe.tar.xz" || return 1
+    mkdir "$tmpdir/xz-probe-bin" || return 1
+    xz_said="$(xz_tar -xvf "$tmpdir/xz-probe.tar.xz" -C "$tmpdir/xz-probe-bin" tirion 2>&1)" || return 1
+    one_cli_member "$xz_said" || return 1
+    printf '%b' "$xz_bytes" | cmp -s - "$tmpdir/xz-probe-bin/tirion"
+  )
+}
+
 # Whether $1 is a regular file whose mode lets its owner run it: the mode
 # bits alone, which a folder that can't run programs leaves as they are,
 # where `test -x` asks the system, which says no there.
@@ -3268,15 +3456,19 @@ program_refused_here() {
   [ -z "$3" ] && runnable_by_mode "$1" && { [ "$2" -eq 126 ] || ! system_runs "$1"; }
 }
 
-# A matching version can still be an emulated x64 install. Only native
-# images may take the ARM64 current-version shortcut.
+# On Linux, an XZ driver must match the native ELF machine. ARM64 also
+# requires a native image for the installed and staged programs.
 native_program_matches_platform() {
   native_program="$1"
-  [ "$PLATFORM_ARTIFACT" = tirion-linux-arm64-musl ] || return 0
+  case "$PLATFORM_ARTIFACT:${2:-}" in
+    tirion-linux-arm64-musl:*) native_machine=b700 ;;
+    tirion-linux-x86-64-musl:driver) native_machine=3e00 ;;
+    *) return 0 ;;
+  esac
   [ -f "$native_program" ] && [ ! -L "$native_program" ] || return 1
   native_header="$(od -An -tx1 -N20 "$native_program" 2>/dev/null | tr -d "$WHITESPACE_CLASS")" || return 1
   case "$native_header" in
-    7f454c460201????????????????????????b700) return 0 ;;
+    7f454c460201????????????????????????"$native_machine") return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -3530,7 +3722,10 @@ desktop_state_value() {
 
 # Ends the subshell with the app part's failure: $1 its raw cause, in one
 # line, and $2 what failed where the run words it apart from a failed lookup,
-# download or check (desktop_failure_words): none, libraries or glibc.
+# download or check (desktop_failure_words): none, libraries or glibc; room,
+# where $1 says in words that the temporary folder could not take the
+# download; or changed, unwritable or unreadable, the kind of an unpack that
+# failed (unpack_failure).
 desktop_fail() {
   desktop_failure="$1"
   desktop_failure_class="${2:-}"
@@ -3541,15 +3736,29 @@ desktop_fail() {
 
 # Ends the subshell with a GitHub request of the app part that failed, $1
 # saying what it could not read, and GitHub's answer beside it. The request's
-# kind goes to the run as the subshell ends (desktop_part_ended).
+# kind goes to the run as the subshell ends (desktop_part_ended). A download
+# its client could not write is the run's temporary folder's, as a download
+# that would not fit there is (require_download_room).
 desktop_request_failed() {
   desktop_request="$1"
   describe_github_failure
   case "$GITHUB_FAILURE_KIND" in
     credential|access|rate|network|server) FAILURE_KIND="$GITHUB_FAILURE_KIND" ;;
+    disk) desktop_fail "$(download_unsaved_clause)" room ;;
     *) ;;
   esac
   desktop_fail "$desktop_request: $GITHUB_FAILURE_REASON"
+}
+
+# Ends the subshell where the unpack of the checked package desktop_package
+# by the tool $1, which said $2 and ended with the status $3, failed; $4 and
+# on read the whole package with a tool that writes nothing
+# (unpack_failure). The tool goes to the run, which words the failure.
+desktop_unpack_failed() {
+  desktop_unpack_tool="$1"
+  unpack_failure "$desktop_package" "$DESKTOP_SHA256" "$@"
+  desktop_state unpack-tool "$desktop_unpack_tool"
+  desktop_fail "$UNPACK_SAID" "$UNPACK_KIND"
 }
 
 # What the app part's subshell leaves for the run as it ends: the kind of a
@@ -3866,6 +4075,10 @@ forget_dogfood_run_environment() {
 # Tirion Desktop of the release this run installs, as select_release_desktop
 # finds it.
 select_desktop_build() {
+  case "$DESKTOP_PLATFORM" in
+    macos) DESKTOP_XZ_FILE="${XZ_ARCHIVE:+Tirion-Desktop-$version-macos-arm64.tar.xz}" ;;
+    linux) DESKTOP_XZ_FILE="${XZ_ARCHIVE:+tirion-desktop-$version-linux-$DESKTOP_PACKAGE_ARCH.tar.xz}" ;;
+  esac
     select_release_desktop
     return 0
 }
@@ -4039,7 +4252,7 @@ verify_desktop_signature() {
 # $DESKTOP_APP_NAME.app all the same.
 find_macos_package_app() {
   set -- "$1"/*.app
-  if [ "$#" -ne 1 ] || [ ! -d "$1" ]; then
+  if [ "$#" -ne 1 ] || [ ! -d "$1" ] || [ -L "$1" ]; then
     desktop_fail "$DESKTOP_FILE holds no $DESKTOP_APP_NAME.app"
   fi
   MACOS_PACKAGE_APP="$1"
@@ -4107,7 +4320,9 @@ desktop_retry_step() {
 # DESKTOP_CAUSE, the raw cause beside either, empty where the sentence says
 # it all; and DESKTOP_FAILED_KIND, what stopped it. A lookup that failed is
 # told apart from one that found no build, and both from a build that could
-# not be downloaded and checked or cannot run here.
+# not be downloaded and checked or cannot run here, a download the run's
+# temporary folder had no room for, and a package that passed its checks
+# but could not be unpacked, as unpack_failure tells why.
 desktop_failure_words() {
   DESKTOP_CAUSE="$(desktop_failure_reason)"
   DESKTOP_FAILED_KIND="$(desktop_state_value kind)"
@@ -4137,6 +4352,18 @@ desktop_failure_words() {
       DESKTOP_NOTE="$DESKTOP_UNSUPPORTED_NOTE"
       DESKTOP_CAUSE=""
       ;;
+    room:*)
+      desktop_selected="$(desktop_state_value selected)"
+      DESKTOP_FAILED="Couldn't download $DESKTOP_APP_LABEL${desktop_selected:+ $desktop_selected} · nothing changed · $DESKTOP_CAUSE · $(temporary_room_step)"
+      DESKTOP_NOTE="$DESKTOP_APP_LABEL isn't installed · $DESKTOP_CAUSE · $(temporary_room_step)"
+      DESKTOP_CAUSE=""
+      ;;
+    changed:*|unwritable:*|unreadable:*)
+      desktop_selected="$(desktop_state_value selected)"
+      unpack_failure_words "$(desktop_state_value class)" "$(desktop_state_value unpack-tool)"
+      DESKTOP_FAILED="Couldn't unpack $DESKTOP_APP_LABEL${desktop_selected:+ $desktop_selected} · nothing changed · $UNPACK_REASON · $UNPACK_STEP"
+      DESKTOP_NOTE="$DESKTOP_APP_LABEL isn't installed · $UNPACK_REASON · $UNPACK_STEP"
+      ;;
     *:lookup)
       DESKTOP_FAILED="Couldn't check for $DESKTOP_APP_LABEL · nothing changed · $desktop_retry"
       DESKTOP_NOTE="$DESKTOP_APP_LABEL isn't installed · this installer couldn't check for it · $desktop_retry"
@@ -4164,7 +4391,6 @@ dry_run_desktop_app() {
   desktop_wanted || return 0
   DESKTOP_STATE="$tmpdir/desktop-state"
   rm -f "$DESKTOP_STATE" "$tmpdir/desktop-error"
-  desktop_layout
   desktop_skip_reason
   if [ -n "$DESKTOP_SKIP_REASON" ]; then
     # --app asks for an app this system cannot run.
@@ -4558,9 +4784,12 @@ curl_transfer() {
       --proto "${HTTP_PROTOCOLS:-=https}" --proto-redir =https --dump-header - --write-out '%{url_effective}' \
       "$@" 2>&1 >&3
   )" || curl_status=$?
+  # What curl said goes where it is kept; a write there that fails, as into
+  # a temporary folder the download filled, says nothing and leaves curl's
+  # status, which says what failed, as it is.
   case "$curl_status:$curl_error" in
     35:*"cert already in hash table"*) printf '\nduplicate certificate' ;;
-    *) [ -z "$curl_error" ] || printf '%s\n' "$curl_error" >&"${HTTP_ERRORS_FD:-2}" ;;
+    *) [ -z "$curl_error" ] || printf '%s\n' "$curl_error" >&"${HTTP_ERRORS_FD:-2}" 2>/dev/null || true ;;
   esac
   return "$curl_status"
 }
@@ -4586,7 +4815,9 @@ curl_download() {
       FAILURE_DETAIL="curl exit 35: cert already in hash table"
       err "Couldn't load the trusted certificates · nothing changed · curl found the same certificate twice · set CURL_CA_BUNDLE to a PEM file with each trusted certificate listed once, then run this command again"
     fi
-    printf '%s\n' "$curl_download_answer" | sed '$d' | without_location > "$curl_download_headers"
+    # Headers that cannot be written, as into a full temporary folder, leave
+    # the status unread, and the client's exit status says why it failed.
+    printf '%s\n' "$curl_download_answer" | sed '$d' | without_location > "$curl_download_headers" 2>/dev/null
     case "$curl_download_status" in
       60|77)
         report_tls_failure "${curl_effective_url:-$curl_download_url}" \
@@ -4635,7 +4866,7 @@ wget_request() {
         | WGETRC="$WGET_CONFIG" "$WGET_COMMAND" --quiet --server-response --tries=1 \
             --read-timeout=0 --input-file=- "$@" 2>&1
     )" || wget_request_status=$?
-    printf '%s\n' "$wget_request_answer" | without_location > "$wget_request_headers"
+    printf '%s\n' "$wget_request_answer" | without_location > "$wget_request_headers" 2>/dev/null
     if [ "$wget_request_status" -eq 5 ]; then
       report_tls_failure "$wget_request_url" "$WGET_COMMAND" "$wget_request_status"
     fi
@@ -4808,7 +5039,7 @@ github_request_failed() {
       err "Couldn't ${failed_request#could not } · nothing changed · the download was stopped ($GITHUB_FAILURE_REASON) · try again"
       ;;
     disk)
-      err "Couldn't ${failed_request#could not } · nothing changed · what it downloaded could not be saved, as when the disk is full ($GITHUB_FAILURE_REASON) · free disk space, then try again"
+      err "Couldn't ${failed_request#could not } · nothing changed · $(download_unsaved_clause) · $(temporary_room_step)"
       ;;
     *)
       err "Couldn't download Tirion from GitHub · nothing changed · run this command again"
@@ -4958,13 +5189,15 @@ stop_download_progress() {
 
 # Downloads $1 to $2, reporting its progress against the size $3 where it
 # is known, asking for the media type $4, GitHub's JSON by default, as an
-# artifact's address takes it.
+# artifact's address takes it. A known size is held to the room where the
+# download goes before a byte comes (require_download_room).
 download_with_progress() {
   progress_url="$1"
   progress_destination="$2"
   progress_expected="${3:-}"
   progress_accept="${4:-$GITHUB_JSON_MEDIA_TYPE}"
   progress_headers="$tmpdir/artifact-progress-headers"
+  require_download_room "$progress_destination" "$progress_expected"
   emit_download 0 "$progress_expected"
   download_progress_monitor "$progress_destination" "$progress_expected" "$$" &
   download_progress_pid=$!
@@ -5252,10 +5485,8 @@ reject_dogfood_downgrade() {
 }
 
 # Stops the run before anything is downloaded where this system lacks tar,
-# which unpacks the command line's archive and Tirion Desktop's Linux
-# package. The one ZIP archive this installer takes from a release is Tirion
-# Desktop's macOS package, which ditto, part of macOS, unpacks, so a minimal
-# Linux system such as a container image installs without a ZIP reader.
+# which unpacks the CLI and Desktop's tar archives. Only Desktop on macOS
+# can take a ZIP package from a release, which macOS's ditto unpacks.
 require_unpacking_tools() {
   require tar
 }
@@ -5837,6 +6068,32 @@ find_release_of_three_parts() {
   RELEASE_TAG="v$REQUESTED_VERSION.$release_build"
 }
 
+# From the checked manifest's listing $1 and array $2, select the exact
+# name $3 or, on a capable host, its alternative $4. An alternative can
+# only accompany a complete original. A missing name leaves the result
+# empty; conflicting or incomplete evidence refuses the download.
+select_manifest_file() {
+  manifest_row="$(json_flat_rows "$1" "$2" name size sha256 platform arch \
+    | awk -F '\t' -v primary="s:$3" -v xz="s:$4" -v array="$2" \
+      -v platform="s:${DESKTOP_PLATFORM:-}" -v arch="s:${DESKTOP_ARCH:-}" '
+      $1 == primary || (xz != "s:" && $1 == xz) {
+        if ($1 in rows || $2 !~ /^n:[1-9][0-9]*$/ || length($3) != 66 || $3 !~ /^s:[0-9a-f]+$/) bad = 1
+        if ($1 == xz) {
+          if ((array == "/packages" || $4 != "-") && $4 != platform) bad = 1
+          if ((array == "/packages" || $5 != "-") && $5 != arch) bad = 1
+        }
+        rows[$1] = substr($1, 3) " " substr($2, 3) " " substr($3, 3)
+      }
+      END {
+        if (bad || (xz in rows && !(primary in rows))) exit 1
+        if (primary in rows) print rows[(xz in rows) ? xz : primary]
+      }
+    ')" || return 1
+  read -r MANIFEST_FILE MANIFEST_SIZE MANIFEST_SHA256 <<EOF
+$manifest_row
+EOF
+}
+
 # Reads the release manifest in the file $1, held to the release RELEASE_TAG
 # names: its format, its release and tag, its commit, and this platform's
 # archive among those it names. Sets version, build_number, head_sha,
@@ -5849,7 +6106,7 @@ read_release_manifest() {
   release_manifest_file="$1"
   release_listing="$tmpdir/release-manifest.flat"
   RELEASE_MANIFEST_PROBLEM="$RELEASE_MANIFEST is not a JSON document"
-  json_flatten "$release_manifest_file" '^$|^/(format|release|tag|commit)$|^/archives$|^/archives/[0-9]+/(name|size|sha256)$' \
+  json_flatten "$release_manifest_file" '^$|^/(format|release|tag|commit)$|^/archives$|^/archives/[0-9]+/(name|size|sha256|platform|arch)$' \
     > "$release_listing" 2>/dev/null || return 1
   RELEASE_MANIFEST_PROBLEM="$RELEASE_MANIFEST is not of format $RELEASE_MANIFEST_FORMAT"
   [ "$(json_flat_value "$release_listing" /format n)" = "$RELEASE_MANIFEST_FORMAT" ] || return 1
@@ -5860,10 +6117,11 @@ read_release_manifest() {
   head_sha="$(json_flat_value "$release_listing" /commit s)"
   RELEASE_MANIFEST_PROBLEM="$RELEASE_MANIFEST names no commit"
   printf '%s' "$head_sha" | grep -Eq '^[0-9a-f]{40}$' || return 1
-  release_archive_row="$(json_flat_rows "$release_listing" /archives name size sha256 \
-    | awk -F '\t' -v name="s:$ARCHIVE" '$1 == name { print; exit }')"
-  RELEASE_ARCHIVE_SIZE="$(printf '%s' "$release_archive_row" | awk -F '\t' '$2 ~ /^n:[0-9]+$/ { print substr($2, 3) }')"
-  RELEASE_ARCHIVE_SHA256="$(printf '%s' "$release_archive_row" | awk -F '\t' 'length($3) == 66 && $3 ~ /^s:[0-9a-f]+$/ { print substr($3, 3) }')"
+  RELEASE_MANIFEST_PROBLEM="$RELEASE_MANIFEST has invalid or conflicting entries for $ARCHIVE${XZ_ARCHIVE:+ or $XZ_ARCHIVE}"
+  select_manifest_file "$release_listing" /archives "$ARCHIVE" "${XZ_ARCHIVE:-}" || return 1
+  ARCHIVE="${MANIFEST_FILE:-$ARCHIVE}"
+  RELEASE_ARCHIVE_SIZE="$MANIFEST_SIZE"
+  RELEASE_ARCHIVE_SHA256="$MANIFEST_SHA256"
   version="$release_named"
   build_number="${version##*.}"
   RELEASE_MANIFEST_PROBLEM=""
@@ -5933,7 +6191,7 @@ select_release() {
 # where signatures are checked, its .asc, into artifact_dir and
 # signature_dir.
 download_release_archive() {
-  info "Downloading $ARCHIVE ($(format_download_bytes "$RELEASE_ARCHIVE_SIZE"))"
+  info "Downloading ${cli_download_label:-$ARCHIVE} ($(format_download_bytes "$RELEASE_ARCHIVE_SIZE"))"
   DOWNLOAD_EVENT_ID=cli
   DOWNLOAD_EVENT_NAME="$ARCHIVE"
   release_asset "$ARCHIVE" "$artifact_dir" 1 "$RELEASE_ARCHIVE_SIZE" || release_asset_failed "$ARCHIVE"
@@ -5956,7 +6214,7 @@ check_release_archive() {
   [ -n "$signature_dir" ] || return 0
   release_signature_good "$artifact_dir/$ARCHIVE" "$signature_dir/$ARCHIVE.asc" \
     || release_signature_failed "$ARCHIVE"
-  info "Verified the release signature of $ARCHIVE"
+  info "Verified the release signature of ${cli_download_label:-$ARCHIVE}"
 }
 
 # Tirion Desktop of the release, in stage_desktop's subshell: the package for
@@ -5986,7 +6244,7 @@ select_release_desktop() {
     : > "$desktop_manifest_dir/checked"
   fi
   desktop_manifest_listing="$tmpdir/desktop-manifest.flat"
-  json_flatten "$desktop_manifest_file" '^$|^/(format|release|tag|commit)$|^/packages$|^/packages/[0-9]+/(name|size|sha256)$' \
+  json_flatten "$desktop_manifest_file" '^$|^/(format|release|tag|commit)$|^/packages$|^/packages/[0-9]+/(name|size|sha256|platform|arch)$' \
     > "$desktop_manifest_listing" 2>/dev/null || desktop_fail "$DESKTOP_MANIFEST is not a JSON document"
   [ "$(json_flat_value "$desktop_manifest_listing" /format n)" = "$DESKTOP_MANIFEST_FORMAT" ] \
     || desktop_fail "$DESKTOP_MANIFEST is not of format $DESKTOP_MANIFEST_FORMAT"
@@ -5998,14 +6256,12 @@ select_release_desktop() {
     macos) DESKTOP_FILE="Tirion-Desktop-$version-macos-arm64.zip" ;;
     *) DESKTOP_FILE="tirion-desktop-$version-linux-$DESKTOP_PACKAGE_ARCH.tar.gz" ;;
   esac
-  desktop_package_row="$(json_flat_rows "$desktop_manifest_listing" /packages name size sha256 \
-    | awk -F '\t' -v name="s:$DESKTOP_FILE" '$1 == name { print; exit }')"
-  [ -n "$desktop_package_row" ] || desktop_fail "$DESKTOP_MANIFEST names no $DESKTOP_FILE" none
-  DESKTOP_SIZE="$(printf '%s' "$desktop_package_row" | awk -F '\t' '$2 ~ /^n:[0-9]+$/ { print substr($2, 3) }')"
-  # A SHA-256 by its length and its letters, as read_release_manifest tells it.
-  DESKTOP_SHA256="$(printf '%s' "$desktop_package_row" | awk -F '\t' 'length($3) == 66 && $3 ~ /^s:[0-9a-f]+$/ { print substr($3, 3) }')"
-  [ -n "$DESKTOP_SIZE" ] && [ -n "$DESKTOP_SHA256" ] \
-    || desktop_fail "$DESKTOP_MANIFEST names no size and SHA-256 of $DESKTOP_FILE"
+  select_manifest_file "$desktop_manifest_listing" /packages "$DESKTOP_FILE" "${DESKTOP_XZ_FILE:-}" \
+    || desktop_fail "$DESKTOP_MANIFEST has invalid or conflicting entries for $DESKTOP_FILE${DESKTOP_XZ_FILE:+ or $DESKTOP_XZ_FILE}"
+  [ -n "$MANIFEST_FILE" ] || desktop_fail "$DESKTOP_MANIFEST names no $DESKTOP_FILE" none
+  DESKTOP_FILE="$MANIFEST_FILE"
+  DESKTOP_SIZE="$MANIFEST_SIZE"
+  DESKTOP_SHA256="$MANIFEST_SHA256"
   DESKTOP_VERSION="$version"
 }
 
@@ -6138,6 +6394,8 @@ discard_stage_assembly() {
 # signature.
 download_platform_archive() {
   [ ! -f "$artifact_dir/$ARCHIVE" ] || return 0
+  cli_download_label=""
+  [ "$ARCHIVE" != "$XZ_ARCHIVE" ] || cli_download_label="Tirion CLI"
     download_release_archive
     return 0
 }
@@ -6145,7 +6403,10 @@ download_platform_archive() {
 # Stages the CLI: the platform archive held to its published checksum and,
 # where one was downloaded, to its detached signature, as a release's are
 # held (signature_good), then the tirion it holds, with its macOS signature
-# and, on ARM Linux, its native image checked.
+# and, on ARM Linux, its native image checked. What the unpacking tools say stays
+# off the terminal: an unpack that fails says why in words of its own
+# (unpack_failure), the first line they said as its cause, and a run whose
+# copy could not be written says so as any save in the install folder does.
 stage_cli() {
   download_platform_archive
   # A driver that stages alone reads the check as a step of its own; a run
@@ -6165,8 +6426,27 @@ stage_cli() {
     cp "$signature_dir/$ARCHIVE.asc" "$stage_cli_folder/" \
       || save_failed "could not copy $ARCHIVE.asc into $stage_cli_folder"
   fi
-  tar -xzf "$stage_cli_folder/$ARCHIVE" -C "$stage_cli_folder/bin" tirion \
-    || download_failed "could not unpack tirion from $ARCHIVE"
+  stage_cli_status=0
+  if [ "$ARCHIVE" = "$XZ_ARCHIVE" ]; then
+    xz_file "$stage_cli_folder/$ARCHIVE" || download_failed "$ARCHIVE is not a complete XZ file"
+    stage_cli_said="$(xz_tar -xvf "$stage_cli_folder/$ARCHIVE" -C "$stage_cli_folder/bin" tirion 2>&1)" \
+      || stage_cli_status=$?
+    if [ "$stage_cli_status" -eq 0 ] && ! one_cli_member "$stage_cli_said"; then
+      download_failed "$ARCHIVE did not unpack exactly one tirion"
+    fi
+    set -- xz_tar -xOf "$stage_cli_folder/$ARCHIVE" tirion
+  else
+    stage_cli_said="$(tar -xzf "$stage_cli_folder/$ARCHIVE" -C "$stage_cli_folder/bin" tirion 2>&1)" \
+      || stage_cli_status=$?
+    set -- tar -xzOf "$stage_cli_folder/$ARCHIVE" tirion
+  fi
+  if [ "$stage_cli_status" -ne 0 ]; then
+    unpack_failure "$stage_cli_folder/$ARCHIVE" "$stage_cli_expected" tar "$stage_cli_said" "$stage_cli_status" "$@"
+    [ "$UNPACK_KIND" != unwritable ] || save_failed "$UNPACK_SAID"
+    unpack_failure_words "$UNPACK_KIND" tar
+    FAILURE_DETAIL="$UNPACK_SAID"
+    err "Couldn't unpack $(selected_build) · nothing changed · $UNPACK_REASON · $UNPACK_STEP"
+  fi
   [ -f "$stage_cli_folder/bin/tirion" ] && [ ! -L "$stage_cli_folder/bin/tirion" ] \
     || build_incomplete "$ARCHIVE holds no tirion"
   chmod 755 "$stage_cli_folder/bin/tirion"
@@ -6200,7 +6480,6 @@ stage_desktop() {
   desktop_wanted || return 0
   DESKTOP_STATE="$tmpdir/desktop-state"
   rm -f "$DESKTOP_STATE" "$tmpdir/desktop-error"
-  desktop_layout
   desktop_skip_reason
   if [ -n "$DESKTOP_SKIP_REASON" ]; then
     ! desktop_required || err "$DESKTOP_SKIP_FAILED"
@@ -6235,13 +6514,16 @@ stage_desktop() {
 # The app's part of the stage, in stage_desktop's subshell: app/release.json,
 # and the package unpacked, app/<name>.app on macOS with its Developer ID
 # signature checked, app/package on Linux with the libraries it needs. Once
-# the build is found, a failure is its download's or its check's.
+# the build is found, a failure is its download's or its check's, or its
+# unpack's, whose tool's lines stay off the terminal (desktop_unpack_failed).
 stage_desktop_steps() {
   select_desktop_build
   desktop_state phase download
   desktop_state selected "$DESKTOP_VERSION"
+  desktop_download_label=""
+  [ "$DESKTOP_FILE" != "$DESKTOP_XZ_FILE" ] || desktop_download_label="$DESKTOP_APP_LABEL"
     info "$DESKTOP_APP_LABEL: version $DESKTOP_VERSION"
-    info "Downloading $DESKTOP_FILE$(desktop_size_note "$DESKTOP_FILE")"
+    info "Downloading ${desktop_download_label:-$DESKTOP_FILE}$(desktop_size_note "$DESKTOP_FILE")"
     DOWNLOAD_EVENT_ID=app
     DOWNLOAD_EVENT_NAME="$DESKTOP_FILE"
     download_release_desktop "$tmpdir/desktop-package"
@@ -6249,18 +6531,38 @@ stage_desktop_steps() {
     # is, as on a Mac without gpg, the manifest's size and SHA-256 alone,
     # and the app's Developer ID signature below.
     if release_signatures_checked; then
-      info "Verified $DESKTOP_FILE against the release's signed manifest"
+      info "Verified ${desktop_download_label:-$DESKTOP_FILE} against the release's signed manifest"
     else
-      info "Verified $DESKTOP_FILE against the size and SHA-256 $DESKTOP_MANIFEST names"
+      info "Verified ${desktop_download_label:-$DESKTOP_FILE} against the size and SHA-256 $DESKTOP_MANIFEST names"
     fi
   desktop_unpacked="$tmpdir/desktop-unpacked"
   rm -rf "$desktop_unpacked"
   mkdir -p "$desktop_unpacked" "$STAGE_ASSEMBLY/app"
+  desktop_unpack_status=0
+  if [ "$DESKTOP_PLATFORM" = macos ]; then
+    require ditto
+    require codesign
+  fi
+  if [ "$DESKTOP_FILE" = "$DESKTOP_XZ_FILE" ]; then
+    xz_file "$desktop_package" || desktop_fail "$DESKTOP_FILE is not a complete XZ file"
+    desktop_tar_options=-xf
+    [ "$DESKTOP_PLATFORM" != macos ] || desktop_tar_options=-xpf
+    desktop_unpack_said="$(xz_tar "$desktop_tar_options" "$desktop_package" -C "$desktop_unpacked" 2>&1)" || desktop_unpack_status=$?
+    [ "$desktop_unpack_status" -eq 0 ] \
+      || desktop_unpack_failed tar "$desktop_unpack_said" "$desktop_unpack_status" xz_tar -xOf "$desktop_package"
+  elif [ "$DESKTOP_PLATFORM" = macos ]; then
+    # macOS's tar reads a ZIP archive too, which ditto has no way to read
+    # without writing.
+    desktop_unpack_said="$(ditto -x -k "$desktop_package" "$desktop_unpacked" 2>&1)" || desktop_unpack_status=$?
+    [ "$desktop_unpack_status" -eq 0 ] \
+      || desktop_unpack_failed ditto "$desktop_unpack_said" "$desktop_unpack_status" tar -xOf "$desktop_package"
+  else
+    desktop_unpack_said="$(tar -xzf "$desktop_package" -C "$desktop_unpacked" 2>&1)" || desktop_unpack_status=$?
+    [ "$desktop_unpack_status" -eq 0 ] \
+      || desktop_unpack_failed tar "$desktop_unpack_said" "$desktop_unpack_status" tar -xzOf "$desktop_package"
+  fi
   case "$DESKTOP_PLATFORM" in
     macos)
-      require ditto
-      require codesign
-      ditto -x -k "$desktop_package" "$desktop_unpacked" || desktop_fail "could not unpack $DESKTOP_FILE"
       find_macos_package_app "$desktop_unpacked"
       ditto "$MACOS_PACKAGE_APP" "$STAGE_ASSEMBLY/app/$DESKTOP_APP_NAME.app" \
         || desktop_fail "could not stage $DESKTOP_APP_LABEL"
@@ -6268,7 +6570,6 @@ stage_desktop_steps() {
       info "Verified $DESKTOP_APP_LABEL's SonarSource Developer ID signature"
       ;;
     linux)
-      tar -xzf "$desktop_package" -C "$desktop_unpacked" || desktop_fail "could not unpack $DESKTOP_FILE"
       desktop_root="$desktop_unpacked/tirion-desktop-$DESKTOP_VERSION-linux-$DESKTOP_PACKAGE_ARCH"
       [ -d "$desktop_root" ] || desktop_fail "$DESKTOP_FILE holds no tirion-desktop-$DESKTOP_VERSION-linux-$DESKTOP_PACKAGE_ARCH folder"
       [ -f "$desktop_root/bin/tirion-desktop" ] || desktop_fail "the Linux package holds no bin/tirion-desktop"
@@ -6614,7 +6915,6 @@ settle_last_update() {
 nothing_left_to_update() {
   CURRENT_APP_OUTCOME=not_installed
   desktop_wanted || return 0
-  desktop_layout
   desktop_skip_reason
   if [ -n "$DESKTOP_SKIP_REASON" ]; then
     # A person who asked for the app with --app, where none is in place, is
@@ -6929,6 +7229,13 @@ main() {
   trap cleanup EXIT
   setup_dogfood_signal_traps
 
+  # Both manifests use the same platform and architecture names, even
+  # when only the CLI is wanted.
+  desktop_layout
+  XZ_ARCHIVE=""
+  if xz_supported 2>/dev/null; then
+    XZ_ARCHIVE="${ARCHIVE%.tar.gz}.tar.xz"
+  fi
     select_release_build
   emit_event selected "\"version\":$(json_quote "$version"),\"build\":$build_number,\"commit\":$(json_quote "$head_sha")${commit_date_rfc3339:+,\"commit_date\":$(json_quote "$commit_date_rfc3339")}${attempt_started_rfc3339:+,\"build_started\":$(json_quote "$attempt_started_rfc3339")}${previous_release:+,\"previous\":$(json_quote "$previous_release")}"
   # A dry run stops once the selection is verified and this platform's archive is

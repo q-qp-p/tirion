@@ -86,8 +86,10 @@ install goes only through the staged build's own update) and runs the
 installer with TIRION_DOGFOOD_DRIVER=tirion-update/1, -StageOnly (beside -NoApp,
 -AppOnly or -Version, and -InstallDir), TIRION_DOGFOOD_STAGE_DIR,
 TIRION_DOGFOOD_EVENTS_FILE, TIRION_DOGFOOD_INSTALL_DIR and TIRION_HOME, then reads
-the events, in the update progress format, which end in `staged`. Any other
-driver, and a driven run without -StageOnly or an empty folder to stage in,
+the events, in the update progress format, which end in `staged`. A driver
+that can take an XZ stage names that same folder in TIRION_DOGFOOD_XZ.
+Without a match the driver gets the ZIP. Another driver protocol and a
+driven run without -StageOnly or an empty folder to stage in
 are refused before anything changes, with a `failed` event in the words the
 person reads.
 #>
@@ -218,6 +220,7 @@ $script:TirionDogfoodEventsPath = ''
 # 'stage_only' leaves it to the driver, in TIRION_DOGFOOD_STAGE_DIR.
 $script:TirionDogfoodRunMode = 'pasted'
 $script:TirionDogfoodStageDirectory = ''
+$script:TirionDogfoodDriverXz = ''
 $TirionDogfoodUpdateFolderName = '.tirion-update'
 $script:TirionDogfoodReleaseVersion = ''
 $script:TirionDogfoodRequestedVersion = ''
@@ -511,6 +514,8 @@ function Initialize-TirionDogfoodDriver {
     $script:TirionDogfoodEventsPath = ''
     $script:TirionDogfoodRunMode = 'pasted'
     $script:TirionDogfoodStageDirectory = ''
+    $script:TirionDogfoodDriverXz = [Environment]::GetEnvironmentVariable('TIRION_DOGFOOD_XZ', 'Process')
+    [Environment]::SetEnvironmentVariable('TIRION_DOGFOOD_XZ', [NullString]::Value, 'Process')
     if ($protocol) {
         # The events file comes first, so that a refusal of the protocol
         # reaches the driver as a failed event in the same words.
@@ -765,6 +770,15 @@ function New-TirionDogfoodIncompleteFailure {
     return (New-TirionDogfoodFailure -Kind $Kind -Message $message -Detail $Detail)
 }
 
+# A part of the download that could not be saved where the update installs it
+# from, in the install folder, $Detail the system's words.
+function New-TirionDogfoodSaveFailure {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string] $Detail)
+    $message = "Couldn't save the download" + $TirionDogfoodJoin + 'nothing changed' + $TirionDogfoodJoin +
+        'make sure you can write to the install folder and its disk has room, then run this command again'
+    return (New-TirionDogfoodFailure -Kind installer -Message $message -Detail $Detail)
+}
+
 # Runs $Write, which saves part of the download where the update installs it
 # from, in the install folder: a failure there says so, with the system's
 # words as its cause.
@@ -773,9 +787,7 @@ function Invoke-TirionDogfoodStageWrite {
     try {
         & $Write
     } catch {
-        $message = "Couldn't save the download" + $TirionDogfoodJoin + 'nothing changed' + $TirionDogfoodJoin +
-            'make sure you can write to the install folder and its disk has room, then run this command again'
-        throw (New-TirionDogfoodFailure -Kind installer -Message $message -Detail ([string]$_.Exception.Message))
+        throw (New-TirionDogfoodSaveFailure -Detail ([string]$_.Exception.Message))
     }
 }
 
@@ -1041,10 +1053,17 @@ function Get-TirionDogfoodRequestErrorMessage {
         'Rate' { return ("Couldn't download Tirion from GitHub" + $unchanged + "run this command again once GitHub's rate limit resets") }
         'Network' { return ("Couldn't reach GitHub" + $unchanged + 'check your connection, then run this command again') }
         'Server' { return ("Couldn't download Tirion from GitHub" + $unchanged + 'run this command again') }
+        # Every download goes into the run's temporary folder, under the
+        # folder TEMP names, which a run `tirion update install` drives is
+        # given beside the installation, as the POSIX installer words it
+        # (download_unsaved_clause, temporary_room_step).
         'Disk' {
+            $roomStep = if ($script:TirionDogfoodDriven) { 'free disk space, then run this command again' } else {
+                'set TEMP to a folder with more free space, then run this command again'
+            }
             return (($Request -creplace '\A[Cc]ould not ', "Couldn't ") + $unchanged +
-                "what it downloaded could not be saved, as when the disk is full ($($Failure.Reason.TrimEnd('.')))" +
-                $TirionDogfoodJoin + 'free disk space, then try again')
+                "what it downloaded could not be saved in $([IO.Path]::GetTempPath().TrimEnd('\', '/')), as when its disk is full ($($Failure.Reason.TrimEnd('.')))" +
+                $TirionDogfoodJoin + $roomStep)
         }
         default { return ("Couldn't download Tirion from GitHub" + $unchanged + 'run this command again') }
     }
@@ -4635,11 +4654,13 @@ function Invoke-TirionDogfoodShellCommand {
         [string] $Activity,
         [switch] $WaitForCompletion,
         [switch] $PreserveUserEnvironment,
+        [string] $WorkingDirectory,
         # Variables the command gets on top of those, by name; $null removes
         # one.
         [Collections.IDictionary] $Environment
     )
     $start = New-Object Diagnostics.ProcessStartInfo
+    if ($WorkingDirectory) { $start.WorkingDirectory = $WorkingDirectory }
     if ($Binary) {
         $start.FileName = $Binary
         if ($start.PSObject.Properties.Name -contains 'ArgumentList') {
@@ -5712,6 +5733,128 @@ function Set-TirionDogfoodPlatform {
     }
 }
 
+# Use the tar that ships with Windows. Keep the calling folder and the
+# person's PATH out of the search for programs and libraries.
+function Get-TirionDogfoodSystemTar {
+    if (-not [Environment]::SystemDirectory) { return '' }
+    return (Join-Path ([Environment]::SystemDirectory) 'tar.exe')
+}
+
+function Invoke-TirionDogfoodTar {
+    param([string[]] $Arguments)
+    $tar = Get-TirionDogfoodSystemTar
+    if (-not $tar) { throw 'Windows tar.exe is unavailable' }
+    $system = [IO.Path]::GetDirectoryName($tar)
+    $result = Invoke-TirionDogfoodShellCommand -Binary $tar -Arguments $Arguments -WaitForCompletion `
+        -WorkingDirectory $system -Environment @{ PATH = $system; TAR_READER_OPTIONS = $null }
+    if ($result.ExitCode -ne 0) { throw "tar.exe exited with code $($result.ExitCode). $($result.Output)" }
+    return $result.Output
+}
+
+# tar names a failed write in its verbose output but returns no Windows
+# error code for it. Try opening that same file without changing it. Only
+# a sharing, lock or access refusal warrants a wait and another extraction.
+function Wait-TirionDogfoodTarTarget {
+    param([string] $Directory, [string[]] $Names, [string] $Failure)
+    foreach ($name in $Names) {
+        if (-not $Failure.Contains("x ${name}:")) { continue }
+        $target = Join-Path $Directory $name
+        $open = {
+            $item = Get-TirionDogfoodFileSystemItem $target
+            if ($null -ne $item -and $item.IsRegularFile -and ($item.Attributes -band [IO.FileAttributes]::ReadOnly) -eq 0) {
+                $path = ConvertTo-TirionDogfoodNativePath $target
+                [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose()
+            }
+        }
+        try { & $open } catch {
+            if (-not (Test-TirionDogfoodFileHeld -Exception $_.Exception)) { continue }
+            Invoke-TirionDogfoodWhileFileHeld -Path $target -Action $open
+            return $true
+        }
+    }
+    return $false
+}
+
+# Ask for only the root files needed here. Read through the end of the
+# compressed stream and use the names tar prints on the same pass to reject
+# duplicates, which tar would otherwise overwrite.
+function Expand-TirionDogfoodXz {
+    param([string] $Archive, [string] $Directory, [string[]] $Names, [switch] $Probe)
+    # tar auto-detects the format. Check both ends before it can accept
+    # a different format under the XZ name.
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((ConvertTo-TirionDogfoodNativePath $Archive)))
+    try {
+        $magic = [BitConverter]::ToString($reader.ReadBytes(6))
+        $footer = if ($reader.BaseStream.Length -ge 8) {
+            $reader.BaseStream.Position = $reader.BaseStream.Length - 2
+            [BitConverter]::ToString($reader.ReadBytes(2))
+        }
+        if ($magic -cne 'FD-37-7A-58-5A-00' -or $footer -cne '59-5A') {
+            throw "$([IO.Path]::GetFileName($Archive)) is not a complete XZ file"
+        }
+        $arguments = @('--ignore-zeros', '--no-recursion', '-xvf', $Archive, '-C', $Directory) + $Names
+        while ($true) {
+            try {
+                $output = Invoke-TirionDogfoodTar -Arguments $arguments
+                break
+            } catch {
+                if ($Probe -or -not (Wait-TirionDogfoodTarTarget -Directory $Directory -Names $Names -Failure $_.Exception.Message)) { throw }
+            }
+        }
+    } finally {
+        $reader.Dispose()
+    }
+    $written = @($output -split '\r?\n')
+    foreach ($name in $Names) {
+        if ($written.Count -ne $Names.Count -or $written -cnotcontains "x $name") {
+            throw "tar.exe did not unpack exactly one of each requested file. $output"
+        }
+    }
+}
+
+# A pasted run hands the stage to the build offering it. An installed
+# driver must vouch for this exact stage. Some system tar builds delegate
+# XZ to another program, so require built-in liblzma before trying a
+# ustar sample with one instruction encoded with the target's filter
+# and --lzma2=preset=9e,dict=64MiB.
+function Test-TirionDogfoodXzSupport {
+    param([string] $Directory)
+    if ($script:TirionDogfoodRunMode -ceq 'stage_only' -and
+        (-not $script:TirionDogfoodDriverXz -or
+            -not [string]::Equals($script:TirionDogfoodDriverXz, $script:TirionDogfoodStageDirectory, [StringComparison]::Ordinal))) {
+        return $false
+    }
+    try {
+        if ((Invoke-TirionDogfoodTar -Arguments @('--version')) -cnotmatch '\bliblzma/') { return $false }
+        if ($TirionDogfoodWindowsArtifact -ceq 'tirion-windows-arm64-msvc') {
+            $expected = '01-02-03-94'
+            $sample = @'
+/Td6WFoAAATm1rRGAgEKACEBHAD3D9Df4Cf/AFpdADoaSqs5jvwE790Olw/t5h1v
+cB8tnnBk1fLDEsUrXTgKL9xAywwelypvljjznSCLC4CwoXAVhPgzTTbkLlmEvGp2
+JeW9j0Gqp/1ib7ebjwK7bCyx6bx4UBPHAAAAAEBreO+j4v1eAAF2gFAAAAAxhcVk
+scRn+wIAAAAABFla
+'@
+        } else {
+            $expected = 'E8-01-02-03-00'
+            $sample = @'
+/Td6WFoAAATm1rRGAgEEACEBHACHbtrl4Cf/AFtdADoaSqs5jvwE790Olw/t5h1v
+cB7YwY5Hcq5KuKjA3QSpO4qPo46EonvSVRL4EwezJCb8TFrmVM2aUSsvRVBAoWJR
+ZEmvWBixdKoMayjucFfuSr4OE0M7A5LCRwAAAIdzqGhx4lR7AAF3gFAAAACUVpmv
+scRn+wIAAAAABFla
+'@
+        }
+        $probe = Join-Path $Directory ('xz-probe-' + [guid]::NewGuid())
+        [void][IO.Directory]::CreateDirectory($probe)
+        $archive = Join-Path $probe 'probe.tar.xz'
+        [IO.File]::WriteAllBytes($archive, [Convert]::FromBase64String($sample))
+        Expand-TirionDogfoodXz -Archive $archive -Directory $probe -Names 'tirion' -Probe
+        return [BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $probe 'tirion'))) -ceq $expected
+    } catch {
+        # ZIP is available wherever the exact reader cannot be proved.
+        return $false
+    }
+}
+
 function Write-TirionDogfoodDesktopDryRun {
     param(
         [Parameter(Mandatory = $true)][string] $Destination,
@@ -5851,7 +5994,7 @@ function Find-TirionDogfoodPublicRelease {
 }
 
 function Read-TirionDogfoodPublicManifest {
-    param([Parameter(Mandatory = $true)][string] $Path, [Parameter(Mandatory = $true)][string] $Version)
+    param([Parameter(Mandatory = $true)][string] $Path, [Parameter(Mandatory = $true)][string] $Version, [switch] $AppOnly)
     $manifest = $null
     try { $manifest = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $manifest = $null }
     if ($manifest -isnot [pscustomobject] -or
@@ -5862,20 +6005,32 @@ function Read-TirionDogfoodPublicManifest {
         $null -eq $manifest.archives) {
         throw (New-TirionDogfoodDownloadFailure -Version $Version -Detail "$TirionDogfoodPublicManifest is not the manifest of Tirion $Version")
     }
-    $entries = @(@($manifest.archives) | Where-Object { $null -ne $_ -and [string]$_.name -ceq $TirionDogfoodWindowsArchive })
-    if ($entries.Count -eq 0) {
-        throw (New-TirionDogfoodIncompleteFailure -Kind platform -Version $Version `
-            -Detail "$TirionDogfoodPublicManifest names no $TirionDogfoodWindowsArchive")
-    }
-    $entry = $entries[0]
-    if ($entries.Count -ne 1 -or $entry.sha256 -isnot [string] -or $entry.sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
-        -not (Test-TirionDogfoodWholeNumber $entry.size) -or [long]$entry.size -le 0) {
-        throw (New-TirionDogfoodDownloadFailure -Version $Version `
-            -Detail "$TirionDogfoodPublicManifest does not name one size and SHA-256 for $TirionDogfoodWindowsArchive")
+    $xz = [IO.Path]::ChangeExtension($TirionDogfoodWindowsArchive, 'tar.xz')
+    foreach ($name in @($TirionDogfoodWindowsArchive, $xz)) {
+        $entries = @($manifest.archives | Where-Object { $null -ne $_ -and $_.name -is [string] -and $_.name -ceq $name })
+        if ($name -ceq $xz -and ($AppOnly -or $entries.Count -eq 0 -or
+            -not (Test-TirionDogfoodXzSupport -Directory ([IO.Path]::GetDirectoryName($Path))))) { break }
+        if ($entries.Count -eq 0) {
+            throw (New-TirionDogfoodIncompleteFailure -Kind platform -Version $Version `
+                -Detail "$TirionDogfoodPublicManifest names no $name")
+        }
+        $entry = $entries[0]
+        if ($entries.Count -ne 1 -or $entry.sha256 -isnot [string] -or $entry.sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+            -not (Test-TirionDogfoodWholeNumber $entry.size) -or [long]$entry.size -le 0) {
+            throw (New-TirionDogfoodDownloadFailure -Version $Version `
+                -Detail "$TirionDogfoodPublicManifest does not name one size and SHA-256 for $name")
+        }
+        if ($name -ceq $xz -and (
+            ($entry.PSObject.Properties['platform'] -and ($entry.platform -isnot [string] -or $entry.platform -cne 'windows')) -or
+            ($entry.PSObject.Properties['arch'] -and ($entry.arch -isnot [string] -or $entry.arch -cne $TirionDogfoodDesktopArchitecture)))) {
+            throw (New-TirionDogfoodDownloadFailure -Version $Version `
+                -Detail "$TirionDogfoodPublicManifest names a different platform for $name")
+        }
+        $archive = [pscustomobject]@{ Name = $name; Size = [long]$entry.size; Sha256 = [string]$entry.sha256 }
     }
     return [pscustomobject]@{
         Commit = [string]$manifest.commit
-        Archive = [pscustomobject]@{ Name = $TirionDogfoodWindowsArchive; Size = [long]$entry.size; Sha256 = [string]$entry.sha256 }
+        Archive = $archive
     }
 }
 
@@ -5921,7 +6076,7 @@ function Save-TirionDogfoodLatestPublicManifest {
 # Commit, this platform's Archive, and when it was Published, where GitHub's
 # list of releases said.
 function Get-TirionDogfoodPublicRelease {
-    param([string] $RequestedVersion, [Parameter(Mandatory = $true)][string] $Directory)
+    param([string] $RequestedVersion, [Parameter(Mandatory = $true)][string] $Directory, [switch] $AppOnly)
     $version = $RequestedVersion
     $published = $null
     $path = Join-Path $Directory $TirionDogfoodPublicManifest
@@ -5942,7 +6097,7 @@ function Get-TirionDogfoodPublicRelease {
                 -Detail "Tirion $version publishes no $TirionDogfoodPublicManifest")
         }
     }
-    $manifest = Read-TirionDogfoodPublicManifest -Path $path -Version $version
+    $manifest = Read-TirionDogfoodPublicManifest -Path $path -Version $version -AppOnly:$AppOnly
     return [pscustomobject]@{
         Version = $version
         BuildNumber = $version.Split('.')[3]
@@ -5984,11 +6139,12 @@ function Save-TirionDogfoodPublicArchive {
     $archive = Join-Path $Directory $name
     $checksum = $archive + '.sha256'
     if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
-        Write-TirionDogfoodStatus "Downloading $name ($(Format-TirionDogfoodBytes $Release.Archive.Size))" | Out-Host
+        $label = if ($name -ceq $TirionDogfoodWindowsArchive) { $name } else { 'Tirion CLI' }
+        Write-TirionDogfoodStatus "Downloading $label ($(Format-TirionDogfoodBytes $Release.Archive.Size))" | Out-Host
         if (-not (Save-TirionDogfoodPublicFile -Version $Release.Version -Name "$name.sha256" -Destination $checksum)) {
             throw (New-TirionDogfoodIncompleteFailure -Kind platform -Detail "Tirion $($Release.Version) publishes no $name.sha256")
         }
-        # A driven run's download events name the archive as its line does.
+        # The driver's events always identify the actual download.
         $script:TirionDogfoodDownloadEvent = [pscustomobject]@{ Id = 'cli'; Name = $name }
         try {
             Save-TirionDogfoodDownload -Uri (Get-TirionDogfoodPublicFileUri -Version $Release.Version -Name $name) -Token '' `
@@ -6534,11 +6690,10 @@ function Copy-TirionDogfoodStagedFile {
     }
 }
 
-# A scanner can remove an executable during extraction. Only read the
-# ZIP's file list to explain a missing file. The absence alone cannot
-# tell us whether the release is incomplete or what removed the file.
+# A scanner can remove an executable during extraction. tar names each
+# member as it extracts it. Read a ZIP's list only for a missing file.
 function Assert-TirionDogfoodUnpackedImage {
-    param([string] $Archive, [string] $Image)
+    param([string] $Archive, [string] $Image, [switch] $Xz)
     $item = Get-TirionDogfoodFileSystemItem $Image
     if ($null -ne $item -and $item.IsRegularFile) { return }
 
@@ -6550,34 +6705,72 @@ function Assert-TirionDogfoodUnpackedImage {
         throw (New-TirionDogfoodFailure -Kind installer -Message ($message + $script:TirionDogfoodAgainOrReport) `
             -Detail "$file wasn't a regular file after unpacking $name")
     }
-    try {
-        # Windows PowerShell 5.1 keeps ZipFile in a separate assembly.
-        if (-not ('System.IO.Compression.ZipFile' -as [type])) {
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-        }
-        $zip = [IO.Compression.ZipFile]::OpenRead((ConvertTo-TirionDogfoodNativePath $Archive))
+    $kind = 'archive'
+    if (-not $Xz) {
+        $kind = 'ZIP'
         try {
-            # Expand-Archive places ./file and .\file at the root too.
-            $included = ($zip.Entries.FullName -replace '\A(?:\.[\\/])+', '') -icontains $file
-        } finally {
-            $zip.Dispose()
+            # Windows PowerShell 5.1 keeps ZipFile in a separate assembly.
+            if (-not ('System.IO.Compression.ZipFile' -as [type])) {
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+            }
+            $zip = [IO.Compression.ZipFile]::OpenRead((ConvertTo-TirionDogfoodNativePath $Archive))
+            try {
+                # Expand-Archive places ./file and .\file at the root too.
+                $included = ($zip.Entries.FullName -replace '\A(?:\.[\\/])+', '') -icontains $file
+            } finally {
+                $zip.Dispose()
+            }
+        } catch {
+            throw (New-TirionDogfoodFailure -Kind installer -Message ($message + $script:TirionDogfoodAgainOrReport) `
+                -Detail "$file was missing after extraction. Couldn't read the file list of $name. $($_.Exception.Message)")
         }
-    } catch {
-        throw (New-TirionDogfoodFailure -Kind installer -Message ($message + $script:TirionDogfoodAgainOrReport) `
-            -Detail "$file was missing after extraction. Couldn't read the file list of $name. $($_.Exception.Message)")
-    }
-    if (-not $included) {
-        throw (New-TirionDogfoodIncompleteFailure -Detail "$name has no $file at the top level")
+        if (-not $included) {
+            throw (New-TirionDogfoodIncompleteFailure -Detail "$name has no $file at the top level")
+        }
     }
     throw (New-TirionDogfoodFailure -Kind installer -Message ($message +
             "check Windows Security > Protection history or your antivirus log for $file") `
-        -Detail 'The ZIP contains the file, but it was missing after extraction')
+        -Detail "The $kind contains the file, but it was missing after extraction")
+}
+
+# The failure of an unpack of the archive $Archive, held to the SHA-256
+# $Sha256 before it, that $ErrorRecord ended, in the words the POSIX
+# installer gives it (unpack_failure): an archive whose SHA-256 is no longer
+# the one it was checked against changed after its check, as a fault of this
+# computer's memory, disk or filesystem changes it, and a run again
+# downloads it afresh; files Windows could not write for a full disk are a
+# save in the install folder that failed; and anything else is an archive
+# that passed its checks and that this system could not unpack. What
+# Windows said is the cause.
+function New-TirionDogfoodUnpackFailure {
+    param(
+        [Parameter(Mandatory = $true)][string] $Archive,
+        [Parameter(Mandatory = $true)][string] $Sha256,
+        [Parameter(Mandatory = $true)][Management.Automation.ErrorRecord] $ErrorRecord
+    )
+    $detail = (([string]$ErrorRecord.Exception.Message -replace '\s+', ' ').Trim().TrimEnd('.'))
+    $unpack = "Couldn't unpack $(Get-TirionDogfoodSelectedBuild $script:TirionDogfoodReleaseVersion)" + $TirionDogfoodJoin +
+        'nothing changed' + $TirionDogfoodJoin
+    if ((Get-TirionDogfoodFileSha256 -Path $Archive) -cne $Sha256) {
+        return (New-TirionDogfoodFailure -Kind installer -Detail $detail -Message ($unpack +
+                'the download passed its checks, then changed on this computer' + $TirionDogfoodJoin +
+                "run this command again, and if it fails again, check this computer's memory and disk"))
+    }
+    for ($cause = $ErrorRecord.Exception; $null -ne $cause; $cause = $cause.InnerException) {
+        # ERROR_HANDLE_DISK_FULL and ERROR_DISK_FULL.
+        if ($cause -is [IO.IOException] -and ($cause.HResult -band 0xffff) -in @(39, 112)) {
+            return (New-TirionDogfoodSaveFailure -Detail $detail)
+        }
+    }
+    $reader = if ($Archive.EndsWith('.tar.xz', [StringComparison]::Ordinal)) { 'tar.exe' } else { 'Expand-Archive' }
+    return (New-TirionDogfoodFailure -Kind installer -Detail $detail -Message ($unpack +
+            "the download passed its checks, but this system's $reader could not unpack it" + $TirionDogfoodJoin +
+            $script:TirionDogfoodAgainOrReport))
 }
 
 # Stages the CLI: the platform archive as published, held to the one
-# SHA-256 its checksum names for it, and every file it holds unpacked into
-# cli\bin, tirion.exe and its helpers among them, native images on an ARM64
-# machine.
+# SHA-256 its checksum names for it, and both programs in cli\bin, native
+# images on an ARM64 machine. XZ leaves the other files in the archive.
 function Add-TirionDogfoodStagedCli {
     param(
         [Parameter(Mandatory = $true)][string] $Stage,
@@ -6599,6 +6792,10 @@ function Add-TirionDogfoodStagedCli {
     if ((Get-TirionDogfoodFileSha256 -Path $Archive) -cne $expected) {
         throw (New-TirionDogfoodDownloadFailure -Detail "$name does not match its published SHA-256, $expected")
     }
+    $xz = $name.EndsWith('.tar.xz', [StringComparison]::Ordinal)
+    if ($xz -and $name -cne [IO.Path]::ChangeExtension($TirionDogfoodWindowsArchive, 'tar.xz')) {
+        throw (New-TirionDogfoodDownloadFailure -Detail "$name is not the archive for this platform")
+    }
     $cli = Join-Path $Stage 'cli'
     $bin = Join-Path $cli 'bin'
     Invoke-TirionDogfoodStageWrite {
@@ -6609,16 +6806,27 @@ function Add-TirionDogfoodStagedCli {
     # A hold can cut the unpacking short part way, as a scanner that takes an
     # entry just written does: the next try unpacks the archive, checked
     # above, over what the last one left in this run's own stage, which
-    # nothing runs before the checks below.
-    Invoke-TirionDogfoodWhileFileHeld -Path $Archive -Action { Expand-Archive -LiteralPath $Archive -DestinationPath $bin -Force }
+    # nothing runs before the checks below. An unpack that fails says why in
+    # words of its own (New-TirionDogfoodUnpackFailure).
+    try {
+        Invoke-TirionDogfoodWhileFileHeld -Path $Archive -Action {
+            if ($xz) {
+                Expand-TirionDogfoodXz -Archive $Archive -Directory $bin -Names $TirionDogfoodExecutables
+            } else {
+                Expand-Archive -LiteralPath $Archive -DestinationPath $bin -Force
+            }
+        }
+    } catch {
+        throw (New-TirionDogfoodUnpackFailure -Archive $Archive -Sha256 $expected -ErrorRecord $_)
+    }
     $images = @($TirionDogfoodExecutables | ForEach-Object { Join-Path $bin $_ })
-    foreach ($image in $images) { Assert-TirionDogfoodUnpackedImage -Archive $Archive -Image $image }
+    foreach ($image in $images) { Assert-TirionDogfoodUnpackedImage -Archive $Archive -Image $image -Xz:$xz }
     if ($TirionDogfoodWindowsArtifact -ceq 'tirion-windows-arm64-msvc' -and -not (Test-TirionDogfoodArm64Images -Paths $images)) {
         throw (New-TirionDogfoodDownloadFailure -Detail "$name holds no native ARM64 Tirion")
     }
-    # A public release's programs carry its signer's signature, which holds
-    # before the stage's start check runs one.
-    if (Test-TirionDogfoodReleaseSource) { Assert-TirionDogfoodCliSignatures -Paths $images -Archive $name }
+    # Every XZ archive and every public ZIP holds signed programs. Check
+    # both before the stage's start check runs one.
+    if ($xz -or (Test-TirionDogfoodReleaseSource)) { Assert-TirionDogfoodCliSignatures -Paths $images -Archive $name }
 }
 
 function Add-TirionDogfoodStagedInstaller {
@@ -7153,7 +7361,7 @@ function Install-TirionDogfood {
             # The public release, by its manifest, which names the commit it
             # was built from and this platform's archive, and no run whose
             # files expire.
-            $public = Get-TirionDogfoodPublicRelease -RequestedVersion $RequestedVersion -Directory $metadataDir
+            $public = Get-TirionDogfoodPublicRelease -RequestedVersion $RequestedVersion -Directory $metadataDir -AppOnly:$AppOnly
             $script:TirionDogfoodReleaseVersion = $public.Version
             $headSha = $public.Commit
             $metadata = [pscustomobject]@{ version = $public.Version; buildNumber = $public.BuildNumber }
